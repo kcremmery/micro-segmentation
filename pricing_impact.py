@@ -7,6 +7,8 @@ import re
 
 import numpy as np
 import pandas as pd
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 
 PERCENTILES = tuple(range(10, 100, 10))
@@ -22,6 +24,8 @@ def optional_column(source, *names):
 
 
 def safe_ratio(numerator, denominator):
+    if isinstance(denominator, pd.Series):
+        return numerator.where(np.isfinite(numerator)) / denominator.where(np.isfinite(denominator) & denominator.gt(0))
     return numerator / denominator if np.isfinite(denominator) and denominator > 0 and np.isfinite(numerator) else np.nan
 
 
@@ -238,6 +242,21 @@ def calculate_transaction_impact(basis, percentile):
     return pd.concat([source, details], axis=1)
 
 
+def pricing_rates(totals, target, gross, cm_net, proposed_cm_net):
+    """Use the same denominators for individual nodes and vectorised portfolio summaries."""
+    current = safe_ratio(totals["CurrentContributionMarginEUR"], cm_net)
+    proposed = safe_ratio(totals["ProposedContributionMarginEUR"], proposed_cm_net)
+    net = totals["CurrentNetSales"]
+    return {
+        "PricingImpactPercentage": safe_ratio(totals["PricingImpactEUR"], net),
+        "AffectedTransactionsPercentage": safe_ratio(totals["AffectedTransactions"], totals["EligibleTransactions"]),
+        "CurrentCMPercentage": current, "ProposedCMPercentage": proposed,
+        "MarginImprovementPP": (proposed - current) * 100,
+        "CurrentWeightedTarget": 1 - safe_ratio(net, gross) if target == DISCOUNT_TARGET else current,
+        "ProposedWeightedTarget": 1 - safe_ratio(totals["ProposedNetSales"], gross) if target == DISCOUNT_TARGET else proposed,
+    }
+
+
 def calculate_pricing_kpis(basis, transactions):
     """Reconcile any view of the transaction calculation using eligible rows."""
     valid = transactions["CalculationStatus"].eq("Eligible")
@@ -252,28 +271,20 @@ def calculate_pricing_kpis(basis, transactions):
     current_cm = cm.sum(min_count=1)
     incremental_cm = eligible.loc[cm_known, "PricingImpactEUR"].sum(min_count=1)
     proposed_cm = current_cm + incremental_cm
-    current_cm_rate = safe_ratio(current_cm, eligible.loc[cm_known, "CurrentNetSales"].sum())
-    proposed_cm_rate = safe_ratio(proposed_cm, eligible.loc[cm_known, "ProposedNetSales"].sum())
-    if basis.target == DISCOUNT_TARGET:
-        gross = finance["GrossSales"].sum()
-        weighted = 1 - safe_ratio(net, gross)
-        weighted_proposed = 1 - safe_ratio(proposed_net, gross)
-    else:
-        weighted, weighted_proposed = current_cm_rate, proposed_cm_rate
-    return {
+    totals = {
         "EligibleTransactions": len(eligible), "CurrentNetSales": net, "ProposedNetSales": proposed_net,
-        "PricingImpactEUR": impact, "PricingImpactPercentage": safe_ratio(impact, net),
-        "AffectedTransactions": int(affected.sum()),
-        "AffectedTransactionsPercentage": safe_ratio(affected.sum(), len(eligible)),
+        "PricingImpactEUR": impact, "AffectedTransactions": int(affected.sum()),
         "AffectedCustomers": finance.loc[affected, "Customer"].nunique(),
         "CurrentContributionMarginEUR": current_cm, "ProposedContributionMarginEUR": proposed_cm,
         "IncrementalContributionMarginEUR": incremental_cm,
-        "CurrentCMPercentage": current_cm_rate, "ProposedCMPercentage": proposed_cm_rate,
-        "MarginImprovementPP": (proposed_cm_rate - current_cm_rate) * 100,
-        "CurrentWeightedTarget": weighted, "ProposedWeightedTarget": weighted_proposed,
         "ExcludedTransactions": int((~valid).sum()),
         "ExcludedNetSales": transactions.loc[~valid, "CurrentNetSales"].sum(min_count=1),
     }
+    totals.update(pricing_rates(
+        totals, basis.target, finance["GrossSales"].sum(),
+        eligible.loc[cm_known, "CurrentNetSales"].sum(), eligible.loc[cm_known, "ProposedNetSales"].sum(),
+    ))
+    return totals
 
 
 def calculate_pricing(basis, percentile):
@@ -299,6 +310,7 @@ def calculate_pricing(basis, percentile):
 
 
 RATE_COLUMNS = {
+    "CurrentWeightedDiscount", "ProposedWeightedDiscount",
     "ActualTargetValue", "SegmentTargetValue", "ProposedTargetValue", "PriceIncreasePercentage",
     "Mean", "Median", "StdDev", "TargetValue", "CurrentWeightedTarget", "ProposedWeightedTarget",
     "PricingImpactPercentage", "AffectedTransactionsPercentage", "ShareOfOpportunity",
@@ -306,9 +318,8 @@ RATE_COLUMNS = {
 }
 
 
-def pricing_workbook(basis, report, view, segment_summary):
+def pricing_workbook(basis, report, view, segment_summary, customer_tables=None):
     """Export the analysis and the full filtered view, independent of pagination."""
-    output = io.BytesIO()
     view_kpis = calculate_pricing_kpis(basis, view)
     kpis = pd.DataFrame({"Analysis": report.kpis, "Filtered transactions": pd.Series(view_kpis)})
     sheets = {
@@ -316,17 +327,36 @@ def pricing_workbook(basis, report, view, segment_summary):
         "Transactions": report.transactions.sort_values("PricingImpactEUR", ascending=False, kind="stable"),
         "Filtered transactions": view,
     }
+    if customer_tables:
+        sheets.update(customer_tables())
+    return excel_workbook(sheets)
+
+
+def excel_workbook(sheets):
+    output = io.BytesIO()
+    header_fill = PatternFill("solid", fgColor="204B85")
+    header_font = Font(name="Calibri", bold=True, color="FFFFFF")
+    header_alignment = Alignment(vertical="center", horizontal="left", indent=1)
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for name, frame in sheets.items():
-            frame.to_excel(writer, sheet_name=name, freeze_panes=(1, 1))
+            kpi_sheet = name in {"Pricing KPIs", "Portfolio KPIs"}
+            frame.to_excel(writer, sheet_name=name, freeze_panes=(1, 1),
+                           index_label="Metric" if kpi_sheet else frame.index.name)
             sheet = writer.sheets[name]
+            sheet.sheet_view.showGridLines = False
+            sheet.row_dimensions[1].height = 24
+            for col, cell in enumerate(sheet[1], 1):
+                cell.fill, cell.font, cell.alignment = header_fill, header_font, header_alignment
+                sample = [len(str(sheet.cell(i, col).value)) for i in range(2, min(len(frame), 100) + 2)]
+                width = max(15, len(str(cell.value)) + 6, max(sample, default=0) + 2)
+                sheet.column_dimensions[get_column_letter(col)].width = min(width, 65)
             for index, row in enumerate(sheet.iter_rows()):
                 for position, cell in enumerate(row):
                     if cell.data_type in {"f", "e"}:
                         cell.data_type = "s"
                     if cell.data_type != "n" or cell.value is None or position == 0 or index == 0:
                         continue
-                    field = frame.index[index - 1] if name == "Pricing KPIs" else frame.columns[position - 1]
+                    field = frame.index[index - 1] if kpi_sheet else frame.columns[position - 1]
                     if field in RATE_COLUMNS:
                         cell.number_format = "0.00%"
                     elif field.startswith(("Mean_", "Median_", "Avg_")):

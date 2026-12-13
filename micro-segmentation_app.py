@@ -22,6 +22,7 @@ import io
 import math
 import re
 import textwrap
+import zipfile
 
 import matplotlib
 
@@ -43,7 +44,8 @@ from pricing_impact import (
     PERCENTILES, RATE_COLUMNS, PricingBasis, calculate_pricing, calculate_pricing_kpis,
     prepare_pricing, pricing_workbook,
 )
-from pricing_charts import show_pricing_charts
+from pricing_charts import show_portfolio_charts, show_pricing_charts
+from portfolio import MISSING_GROUP, PortfolioReport, PreparedTransactions
 
 
 # ============================================================
@@ -177,7 +179,6 @@ class CartAnalysisResult:
     decision_path: sparse.csc_matrix
     predictor_vars: list[str]
     terminal_summary: pd.DataFrame
-    cp_table: pd.DataFrame
     info_text: str
     na_diag: pd.DataFrame
     feature_names: list[str]
@@ -190,6 +191,15 @@ class CartAnalysisResult:
     def node_labels(self) -> dict[int, str]:
         return build_node_labels(self)
 
+    @cached_property
+    def cp_table(self) -> pd.DataFrame:
+        # Pruning diagnostics fit additional models. Only compute them for a viewed tree.
+        encoded = self.pipeline.named_steps["preprocessor"].transform(self.model_df[self.predictor_vars])
+        return build_cp_table_approximation(
+            encoded, self.model_df[self.target_variable].to_numpy(),
+            self.model.min_samples_split, self.model.min_samples_leaf, self.model.max_depth,
+        )
+
 
 class NoCompleteTransactions(ValueError):
     def __init__(self, pricing_basis):
@@ -200,6 +210,70 @@ class NoCompleteTransactions(ValueError):
 # ----------------------------
 # 2. Core analysis function
 # ----------------------------
+
+def read_transactions(file_path_or_buffer) -> PreparedTransactions:
+    # Input data always comes from the first worksheet.
+    with pd.ExcelFile(file_path_or_buffer, engine="openpyxl") as workbook:
+        headers = next(workbook.book.worksheets[0].values, ())
+        identifiers = {name: "string" for name in headers if str(name).startswith("[Pre]") or name == "CustomerID"}
+        df_raw = pd.read_excel(workbook, sheet_name=0, dtype=identifiers)
+        # Text percentages and plain numbers in the existing schema use points.
+        # Excel percent-formatted numbers explicitly store fractions.
+        percentage_columns = {
+            df_raw.columns.get_loc(name): name for name in SOURCE_RATES if name in df_raw
+            and df_raw[name].dropna().map(lambda value: isinstance(value, (int, float))).any()
+        }
+        source_rates = {name: df_raw[name].map(parse_euro_numeric) for name in SOURCE_RATES if name in df_raw}
+        if percentage_columns:
+            first, last = min(percentage_columns), max(percentage_columns)
+            for index, row in enumerate(workbook.book.worksheets[0].iter_rows(
+                min_row=2, max_row=len(df_raw) + 1, min_col=first + 1, max_col=last + 1
+            )):
+                for position, name in percentage_columns.items():
+                    cell = row[position - first]
+                    excel_format = re.sub(r'"[^"]*"|\\.', "", cell.number_format or "")
+                    if cell.data_type == "n" and isinstance(cell.value, (int, float)) and "%" in excel_format:
+                        source_rates[name].iat[index] *= 100
+
+    df_raw.columns = make_unique(df_raw.columns)
+
+    missing_cols = [col for col in REQUIRED_COLUMNS if col not in df_raw.columns]
+    if missing_cols:
+        raise ValueError(
+            "Missing required columns in Excel file: " + ", ".join(missing_cols)
+        )
+
+    df = pd.DataFrame(
+        {
+            "CustomerID": clean_factor(df_raw["CustomerID"]),
+            "UPN": clean_factor(df_raw["UPN"]),
+            "Year": df_raw["Year"].map(parse_euro_numeric),
+            "Month": df_raw["Month"].map(parse_euro_numeric),
+            "NetSales": df_raw["NetSales"].map(parse_euro_numeric),
+            "FreightContribution": df_raw["FreightContribution"].map(parse_euro_numeric),
+            "ContributionMarginPct": source_rates["ContributionMargin%"].loc[df_raw.index],
+            "SalesChannel": clean_factor(df_raw["SalesChannel"]),
+            "DiscountPct": source_rates["Discount%"].loc[df_raw.index],
+            "MakeBuy": clean_factor(df_raw["MakeBuy"]),
+            "SalesRegion": clean_factor(df_raw["SalesRegion"]),
+            "OrderSize": df_raw["OrderSize"].map(parse_euro_numeric),
+        }
+    )
+
+    return PreparedTransactions(df_raw, df)
+
+
+def unassigned_basis(data, target, reason=None):
+    source, finance = data.pricing_data()
+    basis = prepare_pricing(
+        source, finance, pd.Series(dtype=int), sparse.csc_matrix((0, 1)),
+        [-1], [-1], target, ["No fitted CART tree"], parse_euro_numeric,
+    )
+    basis.nodes.loc[0, "IsLeaf"] = False
+    if reason:
+        basis.inputs["Status"] = reason
+    return basis
+
 
 def run_cart_analysis(
     file_path_or_buffer: Any,
@@ -235,61 +309,15 @@ def run_cart_analysis(
     if exclude_predictors is None:
         exclude_predictors = []
 
-    # Input data always comes from the first worksheet.
-    with pd.ExcelFile(file_path_or_buffer, engine="openpyxl") as workbook:
-        df_raw = pd.read_excel(workbook, sheet_name=0)
-        # Text percentages and plain numbers in the existing schema use points.
-        # Excel percent-formatted numbers explicitly store fractions.
-        percentage_columns = {
-            df_raw.columns.get_loc(name): name for name in SOURCE_RATES if name in df_raw
-            and df_raw[name].dropna().map(lambda value: isinstance(value, (int, float))).any()
-        }
-        source_rates = {name: df_raw[name].map(parse_euro_numeric) for name in SOURCE_RATES if name in df_raw}
-        if percentage_columns:
-            first, last = min(percentage_columns), max(percentage_columns)
-            for index, row in enumerate(workbook.book.worksheets[0].iter_rows(
-                min_row=2, max_row=len(df_raw) + 1, min_col=first + 1, max_col=last + 1
-            )):
-                for position, name in percentage_columns.items():
-                    cell = row[position - first]
-                    excel_format = re.sub(r'"[^"]*"|\\.', "", cell.number_format or "")
-                    if cell.data_type == "n" and isinstance(cell.value, (int, float)) and "%" in excel_format:
-                        source_rates[name].iat[index] *= 100
-
-    df_raw.columns = make_unique(df_raw.columns)
-
-    missing_cols = [col for col in REQUIRED_COLUMNS if col not in df_raw.columns]
-    if missing_cols:
-        raise ValueError(
-            "Missing required columns in Excel file: " + ", ".join(missing_cols)
-        )
-
+    data = (file_path_or_buffer if isinstance(file_path_or_buffer, PreparedTransactions)
+            else read_transactions(file_path_or_buffer))
     if preseg_variable is not None and preseg_value is not None:
-        df_raw = df_raw.loc[
-            df_raw[preseg_variable].astype("string").str.strip() == preseg_value
-        ].copy()
-        if df_raw.empty:
+        matches = clean_factor(data.raw[preseg_variable]).eq(preseg_value)
+        data = data.subset(data.raw.index[matches.fillna(False)])
+        if data.raw.empty:
             raise ValueError("No transactions match the selected pre-segmentation value.")
 
-    df = pd.DataFrame(
-        {
-            "CustomerID": clean_factor(df_raw["CustomerID"]),
-            "UPN": clean_factor(df_raw["UPN"]),
-            "Year": df_raw["Year"].map(parse_euro_numeric),
-            "Month": df_raw["Month"].map(parse_euro_numeric),
-            "NetSales": df_raw["NetSales"].map(parse_euro_numeric),
-            "FreightContribution": df_raw["FreightContribution"].map(parse_euro_numeric),
-            "ContributionMarginPct": source_rates["ContributionMargin%"].loc[df_raw.index],
-            "SalesChannel": clean_factor(df_raw["SalesChannel"]),
-            "DiscountPct": source_rates["Discount%"].loc[df_raw.index],
-            "MakeBuy": clean_factor(df_raw["MakeBuy"]),
-            "SalesRegion": clean_factor(df_raw["SalesRegion"]),
-            "OrderSize": df_raw["OrderSize"].map(parse_euro_numeric),
-        }
-    )
-
-    finance = df[["NetSales", *TARGET_VARIABLES]].copy()
-    finance[list(TARGET_VARIABLES)] /= 100
+    df_raw, df = data.raw, data.model
     df = df.replace([np.inf, -np.inf], np.nan)
     df = df.loc[~df[target_variable].isna()].copy()
 
@@ -342,15 +370,10 @@ def run_cart_analysis(
         subset=required_for_prediction,
     ).copy()
 
-    source = df_raw.set_axis(pd.Index(df_raw.index + 2, name="Excel row"))
-    finance.index = source.index
     if model_df.empty:
-        basis = prepare_pricing(
-            source, finance, pd.Series(dtype=int), sparse.csc_matrix((0, 1)),
-            [-1], [-1], target_variable, ["No fitted CART tree"], parse_euro_numeric,
-        )
-        basis.nodes.loc[0, "IsLeaf"] = False
-        raise NoCompleteTransactions(basis)
+        raise NoCompleteTransactions(unassigned_basis(data, target_variable))
+
+    source, finance = data.pricing_data()
 
     categorical_features = [
         col for col in predictor_vars
@@ -423,14 +446,6 @@ def run_cart_analysis(
         .reset_index(drop=True)
     )
 
-    cp_table = build_cp_table_approximation(
-        X_encoded=X_encoded,
-        y=y.to_numpy(),
-        minsplit=minsplit,
-        minbucket=minbucket,
-        maxdepth=maxdepth,
-    )
-
     info_text = (
         f"Target variable: {target_variable}\n\n"
         f"Rows used in model: {len(model_df)}\n\n"
@@ -446,7 +461,6 @@ def run_cart_analysis(
         decision_path=decision_path,
         predictor_vars=predictor_vars,
         terminal_summary=terminal_summary,
-        cp_table=cp_table,
         info_text=info_text,
         na_diag=na_diag,
         feature_names=feature_names,
@@ -455,6 +469,45 @@ def run_cart_analysis(
         target_variable=target_variable,
         pricing_basis=pricing_basis,
     )
+
+
+@dataclass
+class GroupAnalysis:
+    result: CartAnalysisResult | None
+    basis: PricingBasis
+    status: str
+
+
+def fit_groups(data, variable, parameters, progress=None):
+    """Partition once, retaining even the rows for which a model cannot be built."""
+    labels = clean_factor(data.raw[variable]).replace("", pd.NA)
+    missing = "(Missing group)"
+    while labels.eq(missing).any():
+        missing += "*"
+    partitions = data.raw.groupby(labels.fillna(missing), sort=True).groups
+    groups = {}
+    for position, (name, index) in enumerate(partitions.items(), 1):
+        if progress:
+            progress(position, len(partitions), name)
+        subset = data.subset(index)
+        result = None
+        if name == missing:
+            status = MISSING_GROUP
+            basis = unassigned_basis(subset, parameters["target_variable"], status)
+        else:
+            try:
+                result = run_cart_analysis(subset, **parameters)
+                basis = result.pricing_basis
+                status = "Fitted"
+            except NoCompleteTransactions as exc:
+                basis, status = exc.pricing_basis, str(exc)
+            except (ValueError, ArithmeticError, TypeError) as exc:
+                if str(exc).startswith("No predictors left"):
+                    raise
+                status = f"Model failed: {exc}"
+                basis = unassigned_basis(subset, parameters["target_variable"], "Model failed")
+        groups[name] = GroupAnalysis(result, basis, status)
+    return groups
 
 
 def build_cp_table_approximation(
@@ -909,13 +962,13 @@ def pricing_percent(value):
     return "N/A" if pd.isna(value) else f"{100 * value:,.1f}%".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def pricing_euros(value):
+def pricing_euros(value, digits=2):
     if pd.isna(value):
         return "N/A"
     for divisor, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
         if abs(value) >= divisor:
-            return f"€{format_eu_number(value / divisor, 2)}{suffix}"
-    return f"€{format_eu_number(value, 2)}"
+            return f"€{format_eu_number(value / divisor, digits)}{suffix}"
+    return f"€{format_eu_number(value, digits)}"
 
 
 def pricing_tooltips(nodes):
@@ -942,15 +995,15 @@ def pricing_tooltips(nodes):
     return tooltips
 
 
-def show_pricing_kpis(report, basis):
+def show_pricing_kpis(report, basis=None):
     kpis = report.kpis
     customers = ""
-    if basis.inputs["Customer"].notna().any():
+    if basis is not None and basis.inputs["Customer"].notna().any():
         customers = f' · {format_eu_number(kpis["AffectedCustomers"])} customers'
     metrics = [
-        ("Current net sales", pricing_euros(kpis["CurrentNetSales"]),
-         f'Proposed {pricing_euros(kpis["ProposedNetSales"])}'),
-        ("Pricing opportunity", pricing_euros(kpis["PricingImpactEUR"]),
+        ("Current net sales", pricing_euros(kpis["CurrentNetSales"], 1),
+         f'Proposed {pricing_euros(kpis["ProposedNetSales"], 1)}'),
+        ("Pricing opportunity", pricing_euros(kpis["PricingImpactEUR"], 1),
          f'{format_eu_number(kpis["AffectedTransactions"])} transactions{customers}'),
         ("Sales uplift", pricing_percent(kpis["PricingImpactPercentage"]),
          f'{pricing_percent(kpis["AffectedTransactionsPercentage"])} of transactions affected'),
@@ -959,7 +1012,12 @@ def show_pricing_kpis(report, basis):
         metrics.append((
             "Margin improvement", f'{format_eu_number(kpis["MarginImprovementPP"], 1)} pp',
             f'{pricing_percent(kpis["CurrentCMPercentage"])} → {pricing_percent(kpis["ProposedCMPercentage"])}'
-            f' · {pricing_euros(kpis["IncrementalContributionMarginEUR"])} gain',
+            f' · {pricing_euros(kpis["IncrementalContributionMarginEUR"], 1)} gain',
+        ))
+    if basis is None:
+        metrics.append((
+            "Affected customers", format_eu_number(kpis["AffectedCustomers"]),
+            f'Of {format_eu_number(kpis["UniqueCustomers"])} identified customers',
         ))
     cards = "".join(
         f'<div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div>'
@@ -1038,7 +1096,8 @@ def show_node_transactions(result, basis, report, node_id: int, analysis_id: int
         "Segment", [None, *segments], format_func=lambda value: "All" if value is None else str(value),
         key=f"transaction_segment_{analysis_id}_{node_id}",
     )
-    customer = filters[2].text_input("Customer", placeholder="All customers") if has_customer else ""
+    customer = filters[2].text_input("Customer", placeholder="All customers",
+                                     key="transaction_customer") if has_customer else ""
     opportunity_only = st.checkbox("Show only pricing opportunities", key="transaction_opportunity_only")
     if segment is not None:
         transactions = transactions.loc[transactions["CART_Segment_ID"].eq(segment)]
@@ -1113,7 +1172,7 @@ def template_workbook() -> bytes:
 def show_start(valid_upload):
     if valid_upload:
         st.subheader("Ready to analyse")
-        st.write("Review the settings in the sidebar, then select **Run analysis** to build the decision tree.")
+        st.write("Review the settings in the sidebar, then select **Run analysis**.")
     else:
         st.subheader("Find pricing opportunities by segment")
         st.write("Upload an Excel workbook to explore discounts or contribution margins across your transactions.")
@@ -1126,7 +1185,7 @@ def show_start(valid_upload):
     with st.expander("Workbook requirements", expanded=False):
         st.write("Use these column names in the first row of the first worksheet.")
         st.markdown("  ·  ".join(f"`{name}`" for name in REQUIRED_COLUMNS))
-        st.write("Optional columns starting with `[Pre]` let you analyse one group at a time.")
+        st.write("Optional columns starting with `[Pre]` let you analyse a single group or run a separate tree for every group.")
     st.download_button(
         "Download Excel template", data=template_workbook, file_name="transactions-template.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1143,24 +1202,19 @@ def upload_transactions():
     contents = uploaded.getvalue() if uploaded is not None else None
     if contents != st.session_state.get("cart_upload"):
         for key in ("cart_analysis", "cart_pricing_basis", "cart_pricing_view", "cart_preseg_selection",
-                    "cart_run_parameters", "cart_raw_upload", "preseg_variable", "preseg_value"):
+                    "cart_run_parameters", "cart_prepared", "preseg_variable", "preseg_value",
+                    "cart_groups", "cart_portfolio", "cart_group_svg"):
             st.session_state.pop(key, None)
         st.session_state.cart_upload = contents
     if contents is None:
         return None
     try:
-        if "cart_raw_upload" not in st.session_state:
-            raw = pd.read_excel(io.BytesIO(contents), sheet_name=0, engine="openpyxl")
-            raw.columns = make_unique(raw.columns)
-            st.session_state.cart_raw_upload = raw
+        if "cart_prepared" not in st.session_state:
+            st.session_state.cart_prepared = read_transactions(io.BytesIO(contents))
     except Exception as exc:
         st.error(f"Cannot read the first worksheet. {exc}")
         return None
-    raw = st.session_state.cart_raw_upload
-    missing = [c for c in REQUIRED_COLUMNS if c not in raw]
-    if missing:
-        st.html(f'<div class="invalid-file" role="alert">Missing columns — {", ".join(missing)}</div>')
-        return None
+    raw = st.session_state.cart_prepared.raw
     if raw.empty:
         st.warning("The first worksheet has headers but no transactions.")
         return None
@@ -1217,12 +1271,17 @@ def analysis_controls(raw):
             variable = group.selectbox(
                 "Pre-segmentation", variables, key="preseg_variable",
                 format_func=lambda name: re.sub(r"^\[Pre\]\s*", "", name),
-                help="Changing the group reruns the tree using the last applied settings.",
+                help="Select All Groups to fit a separate tree for every value in this column.",
             )
-            values = sorted(raw[variable].dropna().astype("string").str.strip().unique().tolist())
-            if st.session_state.get("preseg_value") not in values:
+            values = sorted(clean_factor(raw[variable]).replace("", pd.NA).dropna().unique().tolist())
+            all_groups = "All Groups"
+            while all_groups in values:
+                all_groups += " (combined)"
+            options = [all_groups, *values]
+            if st.session_state.get("preseg_value") not in options:
                 st.session_state.pop("preseg_value", None)
-            value = choice.selectbox("Group", values, key="preseg_value")
+            selected = choice.selectbox("Group", options, index=1 if values else 0, key="preseg_value")
+            value = None if selected == all_groups else selected
         else:
             benchmark = st.container(width=240)
         percentile = benchmark.selectbox(
@@ -1231,6 +1290,181 @@ def analysis_controls(raw):
             help="A benchmark within each terminal node. Changing it updates pricing without refitting the tree.",
         )
     return variable, value, percentile
+
+
+def render_tree(result, report):
+    fig = plot_custom_tree(result, report.nodes)
+    try:
+        return tree_svg_bytes(fig)
+    finally:
+        plt.close(fig)
+
+
+def tree_archive(portfolio):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for i, (name, group) in enumerate(portfolio.groups.items(), 1):
+            if group.result is not None:
+                # A position prefix keeps filenames unique after sanitising and truncating.
+                label = re.sub(r"[^\w .-]", "_", name)[:80].strip(" .") or "Group"
+                archive.writestr(f"{i:04d}-{label}-P{portfolio.percentile}.svg",
+                                 render_tree(group.result, portfolio.reports[name]))
+    return output.getvalue()
+
+
+def show_rankings(summary):
+    if summary.empty:
+        st.info("No results match the selected filters.")
+        return
+    columns = [
+        "CustomerID", "Group", "SegmentID", "CurrentNetSales", "PricingImpactEUR",
+        "PricingImpactPercentage", "ProposedNetSales", "ShareOfOpportunity", "Status",
+        "AffectedTransactions", "EligibleTransactions", "Transactions", "ExcludedTransactions",
+        "AffectedCustomers", "UniqueCustomers", "Groups", "Segments", "CurrentWeightedDiscount",
+        "ProposedWeightedDiscount", "CurrentCMPercentage", "ProposedCMPercentage",
+        "MarginImprovementPP", "IncrementalContributionMarginEUR",
+    ]
+    table = summary.reset_index()
+    labels = {
+        "CustomerID": "Customer ID", "SegmentID": "Segment ID", "PricingImpactEUR": "Opportunity",
+        "PricingImpactPercentage": "Uplift", "ShareOfOpportunity": "Portfolio share",
+        "CurrentCMPercentage": "Current CM", "ProposedCMPercentage": "Proposed CM",
+        "MarginImprovementPP": "Margin gain (pp)", "IncrementalContributionMarginEUR": "Margin gain",
+    }
+    config = {}
+    for field in columns:
+        label = labels.get(field, re.sub(r"(?<!^)([A-Z])", r" \1", field).capitalize())
+        if field in RATE_COLUMNS:
+            config[field] = st.column_config.NumberColumn(label, format="percent")
+        elif field.endswith(("EUR", "Sales")):
+            config[field] = st.column_config.NumberColumn(label, format="euro")
+        elif field.endswith("PP"):
+            config[field] = st.column_config.NumberColumn(label, format="%.1f")
+        else:
+            config[field] = label
+    st.caption(
+        f'{format_eu_number(len(table))} results · {pricing_euros(table["PricingImpactEUR"].sum(), 1)} opportunity '
+        '· Select a column heading to sort.'
+    )
+    st.dataframe(table[[c for c in columns if c in table]], hide_index=True, column_config=config, width="stretch")
+
+
+def show_customer_analysis(portfolio, batch):
+    views = ["Customers", "By group", "By segment"] if batch else ["Customers", "By segment"]
+    left, middle, right = st.columns([1, 1.4, 1], vertical_alignment="bottom")
+    view = left.selectbox("Breakdown", views, key="customer_view")
+    query = middle.text_input("Search customer ID", placeholder="All customers", key="customer_query").strip()
+    opportunities = right.checkbox("Opportunities only", key="customer_opportunities")
+    if view == "Customers":
+        summary = portfolio.customers
+    else:
+        summary = portfolio.customer_groups if view == "By group" else portfolio.customer_segments
+        if batch:
+            selected = st.multiselect("Filter groups", list(portfolio.groups), key="customer_group_filter")
+            if selected:
+                summary = summary.loc[summary["Group"].isin(selected)]
+        else:
+            summary = summary.drop(columns="Group")
+    if query:
+        summary = summary.loc[summary.index.str.contains(query, case=False, regex=False)]
+    if opportunities:
+        summary = summary.loc[summary["PricingImpactEUR"].gt(0)]
+    show_rankings(summary)
+    if portfolio.rows["CustomerID"].isna().any():
+        st.caption(f"{portfolio.unknown} includes rows without a customer ID. These rows do not count as unique customers.")
+    st.caption("Sales and rates use eligible transactions. Download the Excel report for the full customer breakdown.")
+
+
+def show_model_details(result, diagnostics):
+    if result is None:
+        st.info("A fitted tree is required for model details. Check the transaction exclusion reasons.")
+        return
+    st.subheader("Complexity parameter table")
+    st.dataframe(result.cp_table, width="stretch")
+    st.subheader("Model info")
+    st.text(result.info_text)
+    if diagnostics:
+        st.subheader("Missing values")
+        st.dataframe(result.na_diag, width="stretch")
+    st.caption(
+        "Note: This Python version uses scikit-learn. Categorical predictors are one-hot encoded, "
+        "so split structure can differ slightly from R rpart, which handles categorical predictors directly."
+    )
+
+
+def show_group_tree(portfolio, analysis_id, diagnostics):
+    names = list(portfolio.groups)
+    name = st.selectbox("View group", names, index=None, key=f"drill_group_{analysis_id}",
+                        placeholder="Choose a group to view its decision tree")
+    if name is None:
+        return
+    group = portfolio.groups[name]
+    report = portfolio.reports[name]
+    tree_id = f"{analysis_id}_{names.index(name)}"
+    if st.session_state.get("cart_drill_id") != tree_id:
+        st.session_state.cart_drill_id = tree_id
+        for key in ("transaction_search", "transaction_customer", "transaction_opportunity_only"):
+            st.session_state.pop(key, None)
+    show_pricing_kpis(report, group.basis)
+    node_id = 0
+    if group.result is not None:
+        cached = st.session_state.get("cart_group_svg")
+        if cached is None or cached[:2] != (name, portfolio.percentile):
+            cached = name, portfolio.percentile, render_tree(group.result, report)
+            st.session_state.cart_group_svg = cached
+        node_id = show_scrollable_figure(cached[2], group.result, f"tree_viewer_{tree_id}", report.nodes)
+    else:
+        st.info(group.status)
+    show_node_transactions(group.result, group.basis, report, node_id, tree_id)
+    if group.result is not None:
+        with st.expander("Terminal node summary"):
+            segments = report.segments[list(SEGMENT_COLUMNS)].rename(index=str)
+            st.dataframe(pricing_table_style(segments), width="stretch", column_config=SEGMENT_COLUMNS)
+        with st.expander("Model details"):
+            show_model_details(group.result, diagnostics)
+
+
+def show_portfolio(portfolio, export, variable, parameters, analysis_id, diagnostics):
+    percentile = portfolio.percentile
+    fitted = sum(group.result is not None for group in portfolio.groups.values())
+    with export.container(horizontal=True, horizontal_alignment="right"):
+        st.download_button(
+            "Portfolio (Excel)", data=partial(portfolio.workbook, variable, parameters),
+            file_name=f"pricing-portfolio-P{percentile}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            on_click="ignore", icon=":material/download:",
+            help="All groups, customers, segments and transactions, independent of dashboard filters.",
+        )
+        st.download_button(
+            "Trees (ZIP)", data=partial(tree_archive, portfolio), disabled=not fitted,
+            file_name=f"decision-trees-P{percentile}.zip", mime="application/zip",
+            on_click="ignore", icon=":material/download:", help="One SVG file per fitted group.",
+        )
+    show_pricing_kpis(portfolio)
+    st.caption(f'{format_eu_number(fitted)} fitted trees · {format_eu_number(portfolio.kpis["EligibleTransactions"])} '
+               f'eligible transactions · {TARGET_NAMES[portfolio.target]} benchmark P{percentile} in each terminal segment')
+    if fitted < len(portfolio.groups):
+        st.warning("Some groups have no fitted tree. See Group analysis for their status and Diagnostics in Excel for details.")
+    overview, groups, customers, tree = st.tabs(
+        ["Portfolio overview", "Group analysis", "Customer analysis", "Decision tree"], key="results",
+    )
+    with overview:
+        if portfolio.total > 0:
+            show_portfolio_charts(portfolio)
+        else:
+            st.info("No positive pricing opportunity at the selected percentile.")
+        st.caption("Each group has its own tree. Customer counts are distinct across the portfolio. "
+                   "Uplift equals total opportunity divided by eligible net sales.")
+    with groups:
+        query = st.text_input("Search groups", key="group_query", placeholder="All groups").strip()
+        summary = portfolio.by_group
+        if query:
+            summary = summary.loc[summary.index.str.contains(query, case=False, regex=False)]
+        show_rankings(summary)
+    with customers:
+        show_customer_analysis(portfolio, batch=True)
+    with tree:
+        show_group_tree(portfolio, analysis_id, diagnostics)
 
 
 def main() -> None:
@@ -1248,6 +1482,7 @@ def main() -> None:
         return
     variable, value, percentile = analysis_controls(raw)
     selection = (variable, value)
+    batch = variable is not None and value is None
     applied = st.session_state.get("cart_run_parameters")
     # Refresh the old SVG when an open session switches to the new dashboard.
     if applied and "print_na_diagnostics" in applied:
@@ -1258,26 +1493,44 @@ def main() -> None:
             for name in PricingBasis.__annotations__
         })
     group_changed = applied is not None and selection != st.session_state.get("cart_preseg_selection")
-    if not run and applied is None:
+    if not run and (applied is None or (batch and group_changed)):
+        if batch:
+            st.info("All Groups fits an independent tree for each group. Rows without a group are reported as exclusions.")
         show_start(True)
         return
 
     try:
         if run or group_changed:
             parameters = draft if run else applied
-            try:
-                with st.spinner("Building the decision tree…"):
-                    result = run_cart_analysis(
-                        io.BytesIO(st.session_state.cart_upload), **parameters,
-                        preseg_variable=variable, preseg_value=value,
-                    )
-                basis = result.pricing_basis
-            except NoCompleteTransactions as exc:
-                result = None
-                basis = exc.pricing_basis
+            data = st.session_state.cart_prepared
+            groups = result = basis = None
+            if batch:
+                progress = st.progress(0, text="Preparing groups…")
+
+                def update_progress(position, count, name):
+                    fraction = (position - 1) / count
+                    progress.progress(fraction, text=f"Processing group {position} of {count} · {name} · {fraction:.0%}")
+
+                try:
+                    groups = fit_groups(data, variable, parameters, update_progress)
+                finally:
+                    progress.empty()
+            else:
+                try:
+                    with st.spinner("Building the decision tree…"):
+                        result = run_cart_analysis(
+                            data, **parameters, preseg_variable=variable, preseg_value=value,
+                        )
+                    basis = result.pricing_basis
+                except NoCompleteTransactions as exc:
+                    basis = exc.pricing_basis
+            st.session_state.cart_groups = groups
             st.session_state.cart_analysis = result
             st.session_state.cart_pricing_basis = basis
-            st.session_state.pop("cart_pricing_view", None)
+            for key in ("cart_pricing_view", "cart_portfolio", "cart_group_svg", "customer_group_filter",
+                        "customer_query", "group_query", "customer_view", "customer_opportunities",
+                        "transaction_customer", "transaction_opportunity_only"):
+                st.session_state.pop(key, None)
             st.session_state.cart_analysis_id = st.session_state.get("cart_analysis_id", 0) + 1
             st.session_state.transaction_search = ""
             st.session_state.cart_run_parameters = parameters
@@ -1289,18 +1542,26 @@ def main() -> None:
         if draft != st.session_state.cart_run_parameters:
             st.html('<div class="pending" role="status">Model settings changed. Select <b>Run analysis</b> to apply them. Results still use the last run.</div>')
 
+        portfolio = st.session_state.get("cart_portfolio")
+        if batch:
+            if portfolio is None or portfolio.percentile != percentile:
+                with st.spinner("Calculating pricing and customer results…"):
+                    portfolio = PortfolioReport(st.session_state.cart_groups, percentile)
+                    st.session_state.cart_portfolio = portfolio
+            show_portfolio(portfolio, export, variable, st.session_state.cart_run_parameters, analysis_id, diagnostics)
+            return
+
         cached = st.session_state.get("cart_pricing_view")
         if cached is None or cached[0] != percentile:
             report = calculate_pricing(basis, percentile)
-            svg = None
-            if result is not None:
-                fig = plot_custom_tree(result, report.nodes)
-                try:
-                    svg = tree_svg_bytes(fig)
-                finally:
-                    plt.close(fig)
+            svg = render_tree(result, report) if result is not None else None
             cached = st.session_state.cart_pricing_view = (percentile, report, svg)
         _, report, svg = cached
+        if portfolio is None or portfolio.percentile != percentile:
+            name = value or "All transactions"
+            group = GroupAnalysis(result, basis, "Fitted" if result is not None else "No complete transactions")
+            portfolio = PortfolioReport({name: group}, percentile, {name: report})
+            st.session_state.cart_portfolio = portfolio
         show_pricing_kpis(report, basis)
         rule = (
             f"Discounts above P{percentile} are reduced to each segment’s benchmark."
@@ -1335,33 +1596,20 @@ def main() -> None:
                 segment_summary = segment_summary.join(original_summary)
             segment_summary.index = segment_summary.index.astype(str)
             st.dataframe(pricing_table_style(segment_summary), width="stretch", column_config=SEGMENT_COLUMNS)
+            st.subheader("Customer analysis")
+            show_customer_analysis(portfolio, batch=False)
         with export.container(horizontal=True, horizontal_alignment="right"):
             st.download_button(
                 "Download Pricing Analysis (Excel)",
-                data=partial(pricing_workbook, basis, report, visible_transactions, segment_summary),
+                data=partial(pricing_workbook, basis, report, visible_transactions, segment_summary,
+                             portfolio.customer_tables),
                 file_name=f"pricing-analysis-P{percentile}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 on_click="ignore", icon=":material/download:",
                 help="Includes all transactions and a separate sheet for the current node and filters.",
             )
         with details:
-            if result is None:
-                st.info("A fitted tree is required for model details. Check the transaction exclusion reasons.")
-                return
-            st.subheader("Complexity parameter table")
-            st.dataframe(result.cp_table, width="stretch")
-
-            st.subheader("Model info")
-            st.text(result.info_text)
-
-            if diagnostics:
-                st.subheader("Missing values")
-                st.dataframe(result.na_diag, width="stretch")
-
-            st.caption(
-                "Note: This Python version uses scikit-learn. Categorical predictors are one-hot encoded, "
-                "so split structure can differ slightly from R rpart, which handles categorical predictors directly."
-            )
+            show_model_details(result, diagnostics)
 
     except ValueError as exc:
         st.error(str(exc))

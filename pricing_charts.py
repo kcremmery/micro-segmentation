@@ -23,6 +23,25 @@ def chart_panel(title, caption, chart):
         )
 
 
+def show_portfolio_charts(portfolio):
+    left, right = st.columns(2)
+    for panel, summary, title, color in (
+        (left, portfolio.by_group, "Opportunity by group", BLUE),
+        (right, portfolio.customers, "Opportunity by customer", SKY),
+    ):
+        data = summary.loc[summary["PricingImpactEUR"].gt(0)].head(10).reset_index()
+        key = summary.index.name
+        bars = alt.Chart(data).mark_bar(color=color, cornerRadiusEnd=4, height=15).encode(
+            y=alt.Y(f"{key}:N", sort=None, title=None, axis=alt.Axis(labelLimit=160)),
+            x=alt.X("PricingImpactEUR:Q", title=None, axis=alt.Axis(labelExpr="'€' + format(datum.value, '~s')")),
+            tooltip=[f"{key}:N", alt.Tooltip("PricingImpactEUR:Q", title="Opportunity (€)", format=",.2f"),
+                     alt.Tooltip("PricingImpactPercentage:Q", title="Uplift", format=".1%"),
+                     alt.Tooltip("ShareOfOpportunity:Q", title="Portfolio share", format=".1%")],
+        )
+        with panel:
+            chart_panel(title, "Top 10 by potential sales increase at the selected percentile.", bars)
+
+
 def show_pricing_charts(basis, report, percentile):
     if not report.transactions["CalculationStatus"].eq("Eligible").any():
         st.info("No eligible transactions for pricing. Check the exclusions in the transaction table.")
