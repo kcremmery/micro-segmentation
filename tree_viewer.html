@@ -1,0 +1,21 @@
+<section class="viewer" aria-label="Tree viewer">
+    <div class="toolbar" role="group" aria-label="Tree zoom controls">
+      <label for="zoom">Zoom</label>
+      <button id="zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+      <input id="zoom" type="range" min="100" max="1200" step="25" value="100" aria-label="Tree zoom">
+      <button id="zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+      <output id="zoom-value" for="zoom" aria-live="polite">100%</output>
+      <button id="fit" type="button">Fit</button>
+      <button id="fullscreen" type="button">Full screen</button>
+      <span class="legend" title="The top edge shows pricing opportunity as a percentage of eligible net sales. Grey indicates unavailable data.">
+        Uplift <span id="scale">0% <i></i> <span id="peak"></span></span>
+      </span>
+    </div>
+    <div class="node-info">
+      <span role="status"><strong id="active-node"></strong> <span id="summary"></span></span>
+      <button id="transactions" type="button">View transactions ↓</button>
+    </div>
+    <div id="viewport" tabindex="0" role="region" aria-label="CART tree. Click a node to view transactions. Use zoom controls, then drag or scroll to explore.">
+      <div id="canvas"></div>
+    </div>
+  </section>
