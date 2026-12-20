@@ -8,8 +8,15 @@ export default function ({ parentElement, data, setStateValue }) {
   const zoomIn = parentElement.querySelector("#zoom-in");
   const fullscreen = parentElement.querySelector("#fullscreen");
   const transactions = parentElement.querySelector("#transactions");
-  parentElement.querySelector("#peak").textContent = data.peak;
-  parentElement.querySelector("#scale").classList.toggle("flat", !data.hasRange);
+  const legend = parentElement.querySelector(".legend");
+  legend.hidden = !data.upliftRange;
+  if (data.upliftRange) {
+    const { low, high, colour } = data.upliftRange;
+    legend.querySelector("#low").textContent = low;
+    legend.querySelector("#high").textContent = high ?? "";
+    legend.querySelector("#scale").style.background =
+      colour ?? `linear-gradient(90deg, ${data.upliftColours.join(", ")})`;
+  }
   // Keep the viewport unchanged when node selection or table controls rerun Python.
   const state = viewer.treeState ??= {
     zoom: 1, scale: 1, offsetX: 0, offsetY: 0, svg: null, selected: 0,

@@ -13,6 +13,14 @@ from openpyxl.utils import get_column_letter
 
 PERCENTILES = tuple(range(10, 100, 10))
 DISCOUNT_TARGET = "DiscountPct"
+MARGIN_TARGET = "ContributionMarginPct"
+PRICING_TARGETS = (DISCOUNT_TARGET, MARGIN_TARGET)
+SOURCE_RATES = {"Discount%": DISCOUNT_TARGET, "ContributionMargin%": MARGIN_TARGET}
+TARGET_NAMES = {key: name for name, key in SOURCE_RATES.items()}
+
+
+def target_label(name):
+    return TARGET_NAMES.get(name, name)
 
 
 def optional_column(source, *names):
@@ -66,8 +74,25 @@ def prepare_pricing(source, finance, leaf_ids, decision_path, left, right, targe
     net = finance["NetSales"].astype(float)
     discount = finance["DiscountPct"].astype(float)
     margin = finance["ContributionMarginPct"].astype(float)
-    customer = source["CustomerID"].astype("string").str.strip().replace("", pd.NA)
+    if "CustomerID" in source:
+        customer = source["CustomerID"].astype("string").str.strip().replace("", pd.NA)
+    else:
+        customer = pd.Series(pd.NA, index=source.index, dtype="string")
     segment = leaf_ids.reindex(source.index).astype("Int64")
+
+    if target not in PRICING_TARGETS:
+        # A custom target supports segment statistics without implying a price change.
+        actual = finance[target].astype(float)
+        inputs = pd.DataFrame({
+            "Segment": segment, "Customer": customer, "NetSales": net.where(np.isfinite(net)),
+            "Actual": actual.where(np.isfinite(actual)),
+            "Status": np.select(
+                [~np.isfinite(actual), segment.isna()],
+                ["Missing or non-finite target", "No CART segment (incomplete model inputs)"],
+                default="Eligible",
+            ),
+        })
+        return build_node_statistics(source, inputs, leaf_ids, decision_path, left, right, target, rules)
 
     def amount(*names):
         column = optional_column(source, *names)
@@ -142,6 +167,10 @@ def prepare_pricing(source, finance, leaf_ids, decision_path, left, right, targe
     if quantity_supplied.any():
         inputs["Quantity"] = quantity.where(np.isfinite(quantity) & quantity.gt(0))
 
+    return build_node_statistics(source, inputs, leaf_ids, decision_path, left, right, target, rules)
+
+
+def build_node_statistics(source, inputs, leaf_ids, decision_path, left, right, target, rules):
     assigned = source.index.get_indexer(leaf_ids.index)
     positions = tuple(assigned[decision_path.indices[start:stop]]
                       for start, stop in zip(decision_path.indptr[:-1], decision_path.indptr[1:]))
@@ -155,13 +184,17 @@ def prepare_pricing(source, finance, leaf_ids, decision_path, left, right, targe
                 depths[child] = depths[node] + 1
         data = inputs.iloc[rows]
         eligible = data.loc[data["Status"].eq("Eligible"), "Actual"]
-        statistics.append({
+        stats = {
             "NodeID": node, "ParentNodeID": parents[node], "Depth": depths[node],
             "IsLeaf": left[node] < 0, "SegmentRules": rules[node],
             "Transactions": len(data), "UniqueCustomers": data["Customer"].nunique(),
             "TotalNetSales": data["NetSales"].sum(min_count=1),
-            "TotalGrossSales": data["GrossSales"].sum(min_count=1),
-            "TotalContributionMargin": data["CM"].sum(min_count=1),
+        }
+        if target in PRICING_TARGETS:
+            stats["TotalGrossSales"] = data["GrossSales"].sum(min_count=1)
+            stats["TotalContributionMargin"] = data["CM"].sum(min_count=1)
+        statistics.append({
+            **stats,
             "Mean": eligible.mean(), "Median": eligible.median(), "StdDev": eligible.std(),
             **calculate_segment_percentiles(eligible).to_dict(),
         })
@@ -187,6 +220,13 @@ def _pricing_details(basis, percentile):
     inputs = basis.inputs
     benchmark = inputs["Segment"].map(basis.nodes[f"P{percentile}"])
     net, actual = inputs["NetSales"], inputs["Actual"]
+    details = pd.DataFrame({
+        "CART_Node_ID": inputs["Segment"].notna().map({True: 0, False: pd.NA}).astype("Int64"),
+        "CART_Segment_ID": inputs["Segment"], "SelectedPercentile": f"P{percentile}",
+        "ActualTargetValue": actual, "SegmentTargetValue": benchmark,
+    }, index=inputs.index)
+    if basis.target not in PRICING_TARGETS:
+        return details.assign(CalculationStatus=inputs["Status"])
     eligible = inputs["Status"].eq("Eligible")
     valid_benchmark = np.isfinite(benchmark) & benchmark.lt(1)
     if basis.target == DISCOUNT_TARGET:
@@ -204,15 +244,12 @@ def _pricing_details(basis, percentile):
     improvement = improvement.where(affected, 0)
     status = inputs["Status"].mask(eligible & ~valid_benchmark, "No valid segment benchmark")
     status = status.mask(eligible & valid_benchmark & ~finite_result, "Non-finite pricing result")
-    details = pd.DataFrame({
-        "CART_Node_ID": inputs["Segment"].notna().map({True: 0, False: pd.NA}).astype("Int64"),
-        "CART_Segment_ID": inputs["Segment"], "SelectedPercentile": f"P{percentile}",
-        "ActualTargetValue": actual, "SegmentTargetValue": benchmark,
-        "ProposedTargetValue": proposed.where(valid), "TargetImprovementPP": improvement.where(valid) * 100,
-        "CurrentNetSales": net, "ProposedNetSales": proposed_net.where(valid),
-        "PricingImpactEUR": impact.where(valid), "PriceIncreasePercentage": increase.where(valid),
-        "PricingOpportunityFlag": affected,
-    }, index=inputs.index)
+    details = details.assign(
+        ProposedTargetValue=proposed.where(valid), TargetImprovementPP=improvement.where(valid) * 100,
+        CurrentNetSales=net, ProposedNetSales=proposed_net.where(valid),
+        PricingImpactEUR=impact.where(valid), PriceIncreasePercentage=increase.where(valid),
+        PricingOpportunityFlag=affected,
+    )
     if inputs["CM"].notna().any():
         details["CurrentContributionMarginEUR"] = inputs["CM"]
         details["ProposedContributionMarginEUR"] = (inputs["CM"] + impact).where(valid)
@@ -291,6 +328,10 @@ def calculate_pricing(basis, percentile):
     if percentile not in PERCENTILES:
         raise ValueError("Select a percentile from P10 to P90 in increments of ten.")
     transactions = calculate_transaction_impact(basis, percentile)
+    if basis.target not in PRICING_TARGETS:
+        nodes = basis.nodes.assign(SelectedPercentile=f"P{percentile}", TargetValue=basis.nodes[f"P{percentile}"])
+        segments = nodes.loc[nodes["IsLeaf"]].rename_axis("Segment ID")
+        return PricingReport(transactions, nodes, segments, nodes.loc[0])
     impacts = pd.DataFrame([calculate_pricing_kpis(basis, transactions.iloc[rows]) for rows in basis.node_rows],
                            index=basis.nodes.index)
     nodes = basis.nodes.join(impacts).assign(
@@ -320,6 +361,13 @@ RATE_COLUMNS = {
 
 def pricing_workbook(basis, report, view, segment_summary, customer_tables=None):
     """Export the analysis and the full filtered view, independent of pagination."""
+    if basis.target not in PRICING_TARGETS:
+        return excel_workbook({
+            "Segments": segment_summary, "Nodes": report.nodes,
+            "Transactions": report.transactions, "Filtered transactions": view,
+            **(customer_tables() if customer_tables else {}),
+            "Settings": pd.Series({"Target": basis.target}, name="Value").to_frame(),
+        }, target=basis.target)
     view_kpis = calculate_pricing_kpis(basis, view)
     kpis = pd.DataFrame({"Analysis": report.kpis, "Filtered transactions": pd.Series(view_kpis)})
     sheets = {
@@ -332,7 +380,7 @@ def pricing_workbook(basis, report, view, segment_summary, customer_tables=None)
     return excel_workbook(sheets)
 
 
-def excel_workbook(sheets):
+def excel_workbook(sheets, target=DISCOUNT_TARGET):
     output = io.BytesIO()
     header_fill = PatternFill("solid", fgColor="204B85")
     header_font = Font(name="Calibri", bold=True, color="FFFFFF")
@@ -357,9 +405,11 @@ def excel_workbook(sheets):
                     if cell.data_type != "n" or cell.value is None or position == 0 or index == 0:
                         continue
                     field = frame.index[index - 1] if kpi_sheet else frame.columns[position - 1]
-                    if field in RATE_COLUMNS:
+                    if field in RATE_COLUMNS and target in PRICING_TARGETS:
                         cell.number_format = "0.00%"
-                    elif field.startswith(("Mean_", "Median_", "Avg_")):
+                    elif field in RATE_COLUMNS and target.endswith("%"):
+                        cell.number_format = '0.00"%"'
+                    elif field.startswith(("Mean_", "Median_", "Avg_")) and field.endswith("%"):
                         cell.number_format = '0.00"%"'
                     elif field.endswith(("EUR", "Sales", "Margin", "UnitPrice")) or field.endswith("PP"):
                         cell.number_format = "#,##0.00"

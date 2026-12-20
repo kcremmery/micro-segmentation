@@ -7,13 +7,13 @@
       <output id="zoom-value" for="zoom" aria-live="polite">100%</output>
       <button id="fit" type="button">Fit</button>
       <button id="fullscreen" type="button">Full screen</button>
-      <span class="legend" title="The top edge shows pricing opportunity as a percentage of eligible net sales. Grey indicates unavailable data.">
-        Uplift <span id="scale">0% <i></i> <span id="peak"></span></span>
-      </span>
     </div>
     <div class="node-info">
       <span role="status"><strong id="active-node"></strong> <span id="summary"></span></span>
       <button id="transactions" type="button">View transactions ↓</button>
+    </div>
+    <div class="legend" hidden title="Node colours show pricing opportunity as a percentage of eligible net sales. Red is lowest and green is highest in this tree. Grey indicates unavailable data.">
+      Pricing uplift <span id="low"></span><i id="scale"></i><span id="high"></span>
     </div>
     <div id="viewport" tabindex="0" role="region" aria-label="CART tree. Click a node to view transactions. Use zoom controls, then drag or scroll to explore.">
       <div id="canvas"></div>

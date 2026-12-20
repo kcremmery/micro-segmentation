@@ -6,7 +6,7 @@ from functools import cached_property
 import numpy as np
 import pandas as pd
 
-from pricing_impact import calculate_pricing, excel_workbook, pricing_rates, safe_ratio
+from pricing_impact import PRICING_TARGETS, calculate_pricing, excel_workbook, pricing_rates, safe_ratio, target_label
 
 
 MISSING_GROUP = "Missing group value"
@@ -16,15 +16,22 @@ MISSING_GROUP = "Missing group value"
 class PreparedTransactions:
     raw: pd.DataFrame
     model: pd.DataFrame
+    identifier_columns: tuple[str, ...] = ()
+    target_columns: tuple[str, ...] = PRICING_TARGETS
+    predictor_columns: tuple[str, ...] = ()
 
     def subset(self, index):
         # Keep the original worksheet positions across all trees and exports.
-        return PreparedTransactions(self.raw.loc[index], self.model.loc[index])
+        return PreparedTransactions(
+            self.raw.loc[index], self.model.loc[index],
+            self.identifier_columns, self.target_columns, self.predictor_columns,
+        )
 
     def pricing_data(self):
         source = self.raw.set_axis(pd.Index(self.raw.index + 2, name="Excel row"))
-        finance = self.model[["NetSales", "DiscountPct", "ContributionMarginPct"]].copy()
-        finance[["DiscountPct", "ContributionMarginPct"]] /= 100
+        columns = list(dict.fromkeys(["NetSales", *PRICING_TARGETS, *self.target_columns]))
+        finance = self.model.reindex(columns=columns)
+        finance[list(PRICING_TARGETS)] = finance[list(PRICING_TARGETS)] / 100
         finance.index = source.index
         return source, finance
 
@@ -37,6 +44,13 @@ def pricing_rows(group, basis, report):
     tx = report.transactions
     valid = tx["CalculationStatus"].eq("Eligible")
     inputs = basis.inputs
+    if basis.target not in PRICING_TARGETS:
+        return pd.DataFrame({
+            "Group": group, "CustomerID": inputs["Customer"],
+            "SegmentID": scoped_ids(group, inputs["Segment"]),
+            "Actual": inputs["Actual"].where(valid),
+            "CurrentNetSales": inputs["NetSales"].where(valid),
+        })
     current = tx["CurrentNetSales"].where(valid)
     proposed = tx["ProposedNetSales"].where(valid)
     impact = tx["PricingImpactEUR"].where(valid)
@@ -59,6 +73,12 @@ def pricing_rows(group, basis, report):
 def summarise(rows, keys, target, total):
     """Aggregate eligible amounts first, so each percentage has the correct sales base."""
     grouped = rows.groupby(keys, dropna=False, sort=False)
+    if target not in PRICING_TARGETS:
+        return grouped.agg(
+            Transactions=("Actual", "size"), EligibleTransactions=("Actual", "count"),
+            Mean=("Actual", "mean"), Median=("Actual", "median"),
+            CurrentNetSales=("CurrentNetSales", "sum"),
+        )
     sums = grouped[[
         "CurrentNetSales", "ProposedNetSales", "PricingImpactEUR", "EligibleTransactions",
         "AffectedTransactions", "ExcludedNetSales", "CurrentContributionMarginEUR",
@@ -100,7 +120,7 @@ class PortfolioReport:
         ], verify_integrity=True)
         missing = [name for name, group in groups.items() if group.status == MISSING_GROUP]
         self.rows["NamedGroup"] = self.rows["Group"].mask(self.rows["Group"].isin(missing))
-        self.total = self.rows["PricingImpactEUR"].sum()
+        self.total = self.rows["PricingImpactEUR"].sum() if self.target in PRICING_TARGETS else None
         self.unknown = "(Unidentified)"
         while self.rows["CustomerID"].eq(self.unknown).any():
             self.unknown += "*"
@@ -113,6 +133,9 @@ class PortfolioReport:
     def by_group(self):
         table = summarise(self.rows, ["Group"], self.target, self.total)
         table["Status"] = [self.groups[name].status for name in table.index]
+        table["ccp_alpha"] = table.index.map({
+            name: group.result.model.ccp_alpha for name, group in self.groups.items() if group.result is not None
+        })
         return table
 
     def customer_summary(self, keys):
@@ -167,13 +190,15 @@ class PortfolioReport:
         else:
             nodes = next(iter(self.reports.values())).nodes.iloc[:0].assign(Group="")
         segments = nodes.loc[nodes["IsLeaf"]].rename_axis("SegmentID").copy()
-        segments["ShareOfOpportunity"] = segments["PricingImpactEUR"] / self.total if self.total else np.nan
+        if self.target in PRICING_TARGETS:
+            segments["ShareOfOpportunity"] = segments["PricingImpactEUR"] / self.total if self.total else np.nan
         return segments, nodes
 
     def diagnostics(self, transactions):
         status = transactions["CalculationStatus"]
         unknown = self.rows["CustomerID"].isna()
-        issues = transactions.loc[status.ne("Eligible") | unknown, ["Group", "CustomerID", "CalculationStatus"]].copy()
+        issues = transactions.loc[status.ne("Eligible") | unknown, ["Group", "CalculationStatus"]].copy()
+        issues.insert(1, "CustomerID", self.rows["CustomerID"])
         issues["MissingCustomerID"] = unknown.loc[issues.index]
         issues["GroupStatus"] = issues["Group"].map({name: group.status for name, group in self.groups.items()})
         return issues
@@ -181,6 +206,9 @@ class PortfolioReport:
     def workbook(self, variable, parameters):
         settings = {"Pre-segmentation": variable, "Target percentile": f"P{self.percentile}",
                     **{k: ", ".join(v) if isinstance(v, list) else v for k, v in parameters.items()}}
+        if "cp" in settings and settings["cp"] is None:
+            settings["cp"] = "Automatic"
+        settings["target_variable"] = target_label(self.target)
         segments, nodes = self.model_tables()
         transactions = self.transactions()
         return excel_workbook({
@@ -189,4 +217,4 @@ class PortfolioReport:
             "Segments": segments, "Nodes": nodes, "Transactions": transactions,
             "Diagnostics": self.diagnostics(transactions),
             "Settings": pd.Series(settings, name="Value").rename_axis("Setting").to_frame(),
-        })
+        }, target=self.target)

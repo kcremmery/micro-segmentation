@@ -14,8 +14,8 @@
     border-radius: 14px; background: white;
 }
 .st-key-run_analysis button { min-height: 2.8rem; font-weight: 600; }
-.st-key-results [role="tab"] p { font-size: .96rem; font-weight: 600; }
-.st-key-results [role="tablist"] { gap: clamp(.85rem, 2.8vw, 2rem); }
+:is(.st-key-results, .st-key-portfolio-results) [role="tab"] p { font-size: .96rem; font-weight: 600; }
+:is(.st-key-results, .st-key-portfolio-results) [role="tablist"] { gap: clamp(.85rem, 2.8vw, 2rem); }
 .file-status, .pending {
     color: #155945; background: #E1FAF1; border-radius: .6rem; padding: .6rem .9rem; font-size: .9rem;
 }

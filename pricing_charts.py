@@ -11,12 +11,12 @@ PINK = "#D645CC"
 MINT = "#52DEAD"
 
 
-def chart_panel(title, caption, chart):
+def chart_panel(title, caption, chart, height=230):
     with st.container(border=True, key="chart-" + title.lower().replace(" ", "-")):
         st.markdown(f"**{title}**")
         st.caption(caption)
         st.altair_chart(
-            chart.properties(height=230).configure_view(stroke=None).configure_axis(
+            chart.properties(height=height).configure_view(stroke=None).configure_axis(
                 domain=False, ticks=False, labelPadding=8, gridColor="#EDF1F8", labelColor="#475D7B",
             ),
             width="stretch", theme=None, alt=title,
@@ -24,12 +24,13 @@ def chart_panel(title, caption, chart):
 
 
 def show_portfolio_charts(portfolio):
+    limit = 20
     left, right = st.columns(2)
     for panel, summary, title, color in (
         (left, portfolio.by_group, "Opportunity by group", BLUE),
         (right, portfolio.customers, "Opportunity by customer", SKY),
     ):
-        data = summary.loc[summary["PricingImpactEUR"].gt(0)].head(10).reset_index()
+        data = summary.loc[summary["PricingImpactEUR"].gt(0)].head(limit).reset_index()
         key = summary.index.name
         bars = alt.Chart(data).mark_bar(color=color, cornerRadiusEnd=4, height=15).encode(
             y=alt.Y(f"{key}:N", sort=None, title=None, axis=alt.Axis(labelLimit=160)),
@@ -39,7 +40,8 @@ def show_portfolio_charts(portfolio):
                      alt.Tooltip("ShareOfOpportunity:Q", title="Portfolio share", format=".1%")],
         )
         with panel:
-            chart_panel(title, "Top 10 by potential sales increase at the selected percentile.", bars)
+            chart_panel(title, f"Top {limit} by potential sales increase at the selected percentile.",
+                        bars, height=max(230, 23 * len(data)))
 
 
 def show_pricing_charts(basis, report, percentile):
