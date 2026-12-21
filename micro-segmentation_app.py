@@ -1035,11 +1035,12 @@ def show_scrollable_figure(
     """Keep the viewport and node selection across transaction filter changes."""
     instructions, download = st.columns([3, 1], vertical_alignment="center")
     instructions.caption("Select a node to update the transactions below. Zoom in and drag to explore the tree.")
-    download.download_button(
-        "Download tree", data=tree_svg, file_name="micro-segmentation-tree.svg",
-        mime="image/svg+xml", on_click="ignore", icon=":material/download:", width="stretch",
-        help="Save the entire tree as a scalable SVG image.",
-    )
+    with download.container(horizontal=True, horizontal_alignment="right"):
+        st.download_button(
+            "Decision tree", data=tree_svg, file_name="micro-segmentation-tree.svg",
+            mime="image/svg+xml", on_click="ignore", icon=":material/download:", width=150,
+            help="Save the entire tree as a scalable SVG image.",
+        )
     selected_node = st.session_state.get(key, {}).get("selected_node", 0)
     pricing = result.target_variable in PRICING_TARGETS
     endpoints = None
@@ -1246,18 +1247,18 @@ def show_node_transactions(result, basis, report, node_id: int, analysis_id: int
         st.caption("Includes unassigned rows so you can review their exclusion reasons.")
 
     has_customer = basis.inputs["Customer"].notna().any()
-    filters = st.columns([2, 1, 1] if has_customer else [2, 1])
-    query = filters[0].text_input(
-        "Search transactions", key="transaction_search", placeholder="Customer, product or region",
-        help="Search all source columns in this node. Matches are case-insensitive.",
-    )
-    segments = sorted(transactions["CART_Segment_ID"].dropna().unique())
-    segment = filters[1].selectbox(
-        "Segment", [None, *segments], format_func=lambda value: "All" if value is None else str(value),
-        key=f"transaction_segment_{analysis_id}_{node_id}",
-    )
-    customer = filters[2].text_input("Customer", placeholder="All customers",
-                                     key="transaction_customer") if has_customer else ""
+    with st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="top"):
+        query = st.text_input(
+            "Search transactions", key="transaction_search", placeholder="Customer, product or region", width=250,
+            help="Search all source columns in this node. Matches are case-insensitive.",
+        )
+        segments = sorted(transactions["CART_Segment_ID"].dropna().unique())
+        segment = st.selectbox(
+            "Segment", [None, *segments], format_func=lambda value: "All" if value is None else str(value),
+            key=f"transaction_segment_{analysis_id}_{node_id}", width=180,
+        )
+        customer = st.text_input("Customer", placeholder="All customers",
+                                 key="transaction_customer", width=180) if has_customer else ""
     opportunity_only = pricing and st.checkbox("Show only pricing opportunities", key="transaction_opportunity_only")
     if segment is not None:
         transactions = transactions.loc[transactions["CART_Segment_ID"].eq(segment)]
@@ -1276,8 +1277,9 @@ def show_node_transactions(result, basis, report, node_id: int, analysis_id: int
             f'Pricing opportunity for these transactions: {pricing_euros(filtered_kpis["PricingImpactEUR"])} '
             f'({pricing_percent(filtered_kpis["PricingImpactPercentage"])} of eligible net sales).'
         )
-    toolbar = st.columns([1.5, 1, 1.4, 1], vertical_alignment="bottom")
-    page_size = toolbar[0].selectbox("Rows per page", [25, 50, 100, 250], index=1, key="transaction_page_size")
+    toolbar = st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="bottom")
+    page_size = toolbar.selectbox("Rows per page", [25, 50, 100, 250], index=1,
+                                  key="transaction_page_size", width=50)
     page_context = (analysis_id, node_id, query, page_size, segment, customer, opportunity_only,
                     report.nodes.loc[0, "SelectedPercentile"])
     if st.session_state.get("transaction_page_context") != page_context:
@@ -1293,15 +1295,13 @@ def show_node_transactions(result, basis, report, node_id: int, analysis_id: int
     def move_page(step: int) -> None:
         st.session_state.transaction_page += step
 
-    with toolbar[1]:
-        st.button("Previous", key="transaction_previous", width="stretch",
+    with toolbar:
+        st.button("‹", key="transaction_previous", width=30, help="Previous page",
                   disabled=st.session_state.transaction_page <= 1,
                   on_click=move_page, args=(-1,))
-    with toolbar[2]:
         page = int(st.number_input("Page", min_value=1, max_value=page_count,
-                                   step=1, key="transaction_page"))
-    with toolbar[3]:
-        st.button("Next", key="transaction_next", width="stretch",
+                                   step=1, key="transaction_page", width=50))
+        st.button("›", key="transaction_next", width=30, help="Next page",
                   disabled=page >= page_count, on_click=move_page, args=(1,))
     start = (page - 1) * page_size
     stop = min(start + page_size, len(filtered))
@@ -1367,7 +1367,7 @@ def upload_transactions():
     contents = uploaded.getvalue() if uploaded is not None else None
     if contents != st.session_state.get("cart_upload"):
         for key in ("cart_analysis", "cart_pricing_basis", "cart_pricing_view", "cart_preseg_selection",
-                    "cart_run_parameters", "cart_prepared", "preseg_variable", "preseg_value",
+                    "cart_run_parameters", "cart_prepared", "preseg_variable", "preseg_scope", "preseg_value",
                     "cart_groups", "cart_portfolio", "cart_group_svg", "model_predictors", "model_target"):
             st.session_state.pop(key, None)
         st.session_state.cart_upload = contents
@@ -1467,34 +1467,51 @@ def percentile_hint(target):
 
 def analysis_controls(raw, target):
     variables = [c for c in raw if has_column_prefix(c, PRESEG_PREFIX) and raw[c].notna().any()]
-    variable = value = None
+    variable = value = scope = None
     with st.container(key="analysis-controls"):
-        if variables:
-            group, choice, benchmark = st.columns(3)
-            variable = group.selectbox(
-                "Pre-segmentation", variables, key="preseg_variable",
-                format_func=lambda name: name.lstrip()[len(PRESEG_PREFIX):].strip(),
-                help="Select All Groups to fit a separate tree for every value in this column.",
+        with st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="top"):
+            if variables:
+                variable = st.selectbox(
+                    "Pre-segmentation", variables, key="preseg_variable", width=180,
+                    format_func=lambda name: name.lstrip()[len(PRESEG_PREFIX):].strip(),
+                    help="Select All Groups to fit a separate tree for every value in this column.",
+                )
+                values = sorted(clean_factor(raw[variable]).replace("", pd.NA).dropna().unique().tolist())
+                if not values:
+                    st.session_state.pop("preseg_scope", None)
+                previous_value = st.session_state.get("cart_preseg_selection", (None, None))[1]
+                scope = st.segmented_control(
+                    "Analysis scope", ["All Groups", "Individual Group"],
+                    default="Individual Group" if previous_value in values else "All Groups",
+                    required=True, key="preseg_scope", width=200, disabled=not values,
+                    help="All Groups fits a separate decision tree for each group and shows portfolio results. "
+                         "Individual Group analyses one selected group at a time.",
+                )
+            percentile = st.selectbox(
+                "Target percentile", PERCENTILES, index=4, format_func=lambda p: f"P{p}",
+                key="pricing_percentile", width=180,
+                help=percentile_hint(target),
             )
-            values = sorted(clean_factor(raw[variable]).replace("", pd.NA).dropna().unique().tolist())
-            all_groups = "All Groups"
-            while all_groups in values:
-                all_groups += " (combined)"
-            options = [all_groups, *values]
-            if st.session_state.get("preseg_value") not in options:
+        if scope == "Individual Group":
+            if st.session_state.get("preseg_value") not in values:
                 st.session_state.pop("preseg_value", None)
-            selected = choice.selectbox(
-                "Group", options, index=0, key="preseg_value",
-                help="Changing the group automatically runs the analysis.",
-            )
-            value = None if selected == all_groups else selected
-        else:
-            benchmark = st.container(width=240)
-        percentile = benchmark.selectbox(
-            "Target percentile", PERCENTILES, index=4, format_func=lambda p: f"P{p}",
-            key="pricing_percentile",
-            help=percentile_hint(target),
-        )
+            position = values.index(st.session_state.get("preseg_value", values[0]))
+            with st.container(horizontal=True, horizontal_alignment="left", vertical_alignment="bottom"):
+                st.button(
+                    "‹", key="preseg_previous", help="Previous group", width=30,
+                    disabled=position == 0, on_click=st.session_state.update,
+                    args=({"preseg_value": values[max(0, position - 1)]},),
+                )
+                value = st.selectbox(
+                    "Select group", values, key="preseg_value", index=position, width=180,
+                    help="Changing the group automatically runs the analysis.",
+                )
+                st.button(
+                    "›", key="preseg_next", help="Next group", width=30,
+                    disabled=position == len(values) - 1, on_click=st.session_state.update,
+                    args=({"preseg_value": values[min(len(values) - 1, position + 1)]},),
+                )
+            st.caption(f"{position + 1} of {len(values)}")
     return variable, value, percentile
 
 
@@ -1658,16 +1675,16 @@ def show_portfolio(portfolio, export, variable, parameters, analysis_id, diagnos
     fitted = sum(group.result is not None for group in portfolio.groups.values())
     with export.container(horizontal=True, horizontal_alignment="right"):
         st.download_button(
-            "Portfolio (Excel)", data=partial(portfolio.workbook, variable, parameters),
+            "Portfolio", data=partial(portfolio.workbook, variable, parameters),
             file_name=f"pricing-portfolio-P{percentile}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            on_click="ignore", icon=":material/download:",
+            on_click="ignore", icon=":material/download:", width=150,
             help="All groups, customers, segments and transactions, independent of dashboard filters.",
         )
         st.download_button(
-            "Trees (ZIP)", data=partial(tree_archive, portfolio), disabled=not fitted,
+            "Decision trees", data=partial(tree_archive, portfolio), disabled=not fitted,
             file_name=f"decision-trees-P{percentile}.zip", mime="application/zip",
-            on_click="ignore", icon=":material/download:", help="One SVG file per fitted group.",
+            on_click="ignore", icon=":material/download:", width=150, help="One SVG file per fitted group.",
         )
     show_pricing_kpis(portfolio)
     st.caption(f'{format_eu_number(fitted)} fitted trees · {format_eu_number(portfolio.kpis["EligibleTransactions"])} '
@@ -1675,7 +1692,7 @@ def show_portfolio(portfolio, export, variable, parameters, analysis_id, diagnos
     if fitted < len(portfolio.groups):
         st.warning("Some groups have no fitted tree. See Group analysis for their status and Diagnostics in Excel for details.")
     overview, groups, customers, tree = st.tabs(
-        ["Portfolio overview", "Group analysis", "Customer analysis", "Decision tree"],
+        ["Portfolio overview", "Group analysis", "Customer analysis", "Explore trees"],
         key="portfolio-results", default="Portfolio overview",
     )
     with overview:
@@ -1844,12 +1861,12 @@ def main() -> None:
             show_customer_analysis(portfolio, batch=False)
         with export.container(horizontal=True, horizontal_alignment="right"):
             st.download_button(
-                "Download Pricing Analysis (Excel)" if pricing else "Download Segmentation (Excel)",
+                "Pricing analysis" if pricing else "Download Segmentation (Excel)",
                 data=partial(pricing_workbook, basis, report, visible_transactions, segment_summary,
                              portfolio.customer_tables),
                 file_name=f"{'pricing-analysis' if pricing else 'segmentation'}-P{percentile}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                on_click="ignore", icon=":material/download:",
+                on_click="ignore", icon=":material/download:", width=150 if pricing else "content",
                 help="Includes all transactions and a separate sheet for the current node and filters.",
             )
         with details:

@@ -14,6 +14,21 @@
     border-radius: 14px; background: white;
 }
 .st-key-run_analysis button { min-height: 2.8rem; font-weight: 600; }
+.st-key-preseg_scope [data-testid="stWidgetLabel"] { justify-content: space-between; }
+.st-key-preseg_scope button[data-variant="segmented_control"] {
+    height: 2.5rem; min-height: 2.5rem; padding-inline: 5px;
+}
+:is(.st-key-preseg_previous, .st-key-preseg_next, .st-key-transaction_previous, .st-key-transaction_next) button {
+    min-width: 0; padding-inline: 0;
+}
+.st-key-transaction_page_size [data-testid="stWidgetLabel"] { white-space: nowrap; }
+.st-key-transaction_page_size input { padding-inline: 3px; }
+.st-key-transaction_page_size button[aria-label="Open"] { padding-inline: 1px; }
+.st-key-transaction_page_size button[aria-label="Open"] svg { width: 14px; }
+.st-key-transaction_page :is([data-testid="stNumberInputStepDown"], [data-testid="stNumberInputStepUp"]) {
+    display: none;
+}
+.st-key-transaction_page input { padding-inline: 5px; text-align: center; }
 :is(.st-key-results, .st-key-portfolio-results) [role="tab"] p { font-size: .96rem; font-weight: 600; }
 :is(.st-key-results, .st-key-portfolio-results) [role="tablist"] { gap: clamp(.85rem, 2.8vw, 2rem); }
 .file-status, .pending {
